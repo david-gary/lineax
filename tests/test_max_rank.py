@@ -222,14 +222,14 @@ def test_max_rank_invert_tags_absent_when_no_rank_tag():
 # ---------------------------------------------------------------------------
 
 
-def test_svd_truncates_to_max_rank():
+@pytest.mark.parametrize("solver", (lx.SVD(), lx.RandomisedSVD()))
+def test_svd_truncates_to_max_rank(solver):
     # A genuinely rank-2 matrix, declared rank 2: SVD truncates to 2 components, and
     # the solution matches the untruncated solve. The state keeps the full
     # decomposition, so the trailing components (the null space) remain recoverable.
     u = jax.random.normal(jax.random.PRNGKey(0), (10, 2))
     v = jax.random.normal(jax.random.PRNGKey(1), (10, 2))
     matrix = u @ v.T
-    solver = lx.SVD()
 
     plain = lx.MatrixLinearOperator(matrix)
     (u_full, s_full, vt_full), rank_bound, _ = solver.init(plain, {})
@@ -251,7 +251,8 @@ def test_svd_truncates_to_max_rank():
     assert jnp.allclose(x_plain, x_tagged)
 
 
-def test_svd_raises_when_max_rank_too_small():
+@pytest.mark.parametrize("solver", (lx.SVD(), lx.RandomisedSVD()))
+def test_svd_raises_when_max_rank_too_small(solver):
     # A genuinely rank-3 matrix declared rank 2: truncation would discard a
     # singular value above the rcond threshold, so the solve must raise.
     u = jax.random.normal(jax.random.PRNGKey(0), (10, 3))
@@ -260,7 +261,7 @@ def test_svd_raises_when_max_rank_too_small():
     operator = lx.MatrixLinearOperator(matrix, lx.MaxRankTag(2))
     vector = jnp.arange(10.0) + 0.5
     with pytest.raises(eqx.EquinoxRuntimeError):
-        lx.linear_solve(operator, vector, lx.SVD())
+        lx.linear_solve(operator, vector, solver)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +310,7 @@ def test_hevd_truncates_to_max_rank():
 # reorder. `semidefinite_tag` is also a slice, but at an offset chosen at runtime from
 # the sign of the spectrum. Indefinite operators need the reordering gather. Cover all
 # four branches, and both signs of the runtime-resolved one.
+@pytest.mark.parametrize("solver", (lx.HEVD(), lx.RandomisedHEVD()))
 @pytest.mark.parametrize(
     "tag, eigvals",
     (
@@ -319,9 +321,8 @@ def test_hevd_truncates_to_max_rank():
         (lx.semidefinite_tag, [-3.0, -2.0, 0.0, 0.0, 0.0]),  # -ve -> dynamic slice head
     ),
 )
-def test_hevd_truncation_branches(tag, eigvals):
+def test_hevd_truncation_branches(tag, eigvals, solver):
     matrix = _hermitian_with_spectrum(jax.random.PRNGKey(0), eigvals)
-    solver = lx.HEVD()
     plain = lx.MatrixLinearOperator(matrix, tag)
     tagged = lx.MatrixLinearOperator(matrix, (tag, lx.MaxRankTag(2)))
 
@@ -342,6 +343,7 @@ def test_hevd_truncation_branches(tag, eigvals):
     assert jnp.allclose(x_plain, x_tagged)
 
 
+@pytest.mark.parametrize("solver", (lx.HEVD(), lx.RandomisedHEVD()))
 @pytest.mark.parametrize(
     "tag, eigvals",
     (
@@ -352,11 +354,11 @@ def test_hevd_truncation_branches(tag, eigvals):
         (lx.semidefinite_tag, [-3.0, -2.0, -1.5, 0.0, 0.0]),
     ),
 )
-def test_hevd_raises_when_max_rank_too_small(tag, eigvals):
+def test_hevd_raises_when_max_rank_too_small(tag, eigvals, solver):
     # A genuinely rank-3 Hermitian matrix declared rank 2: truncation would discard an
     # eigenvalue above the rcond threshold, so the solve must raise.
     matrix = _hermitian_with_spectrum(jax.random.PRNGKey(0), eigvals)
     operator = lx.MatrixLinearOperator(matrix, (tag, lx.MaxRankTag(2)))
     vector = jnp.arange(5.0) + 0.5
     with pytest.raises(eqx.EquinoxRuntimeError):
-        lx.linear_solve(operator, vector, lx.HEVD())
+        lx.linear_solve(operator, vector, solver)

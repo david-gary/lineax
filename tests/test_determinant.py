@@ -50,6 +50,7 @@ SQUARE_DET_CASES = [
     (lx.Diagonal(well_posed=False), lx.diagonal_tag),
     (lx.Tridiagonal(), lx.tridiagonal_tag),
     (lx.HEVD(), lx.symmetric_tag),
+    (lx.RandomisedHEVD(), lx.symmetric_tag),
     (lx.Circulant(well_posed=True), lx.circulant_tag),
     (lx.Circulant(well_posed=False), lx.circulant_tag),
     (lx.AutoLinearSolver(well_posed=True), ()),
@@ -71,6 +72,7 @@ COMPLEX_DET_CASES = [
     (lx.Diagonal(well_posed=False), lx.diagonal_tag),
     (lx.Tridiagonal(), lx.tridiagonal_tag),
     (lx.HEVD(), lx.hermitian_tag),
+    (lx.RandomisedHEVD(), lx.hermitian_tag),
     (lx.Circulant(well_posed=True), lx.circulant_tag),
     (lx.Circulant(well_posed=False), lx.circulant_tag),
     (lx.AutoLinearSolver(well_posed=True), ()),
@@ -158,6 +160,7 @@ def test_normal_cholesky_slogdet_rectangular(shape, getkey):
     "solver,tags",
     [
         (lx.SVD(), ()),
+        (lx.RandomisedSVD(), ()),
         (lx.Normal(lx.Cholesky()), lx.positive_semidefinite_tag),
     ],
 )
@@ -172,6 +175,7 @@ def test_slogdet_sign_is_nan(solver, tags, getkey):
     "solver,tags",
     [
         (lx.SVD(), ()),
+        (lx.RandomisedSVD(), ()),
         (lx.Normal(lx.Cholesky()), lx.positive_semidefinite_tag),
     ],
 )
@@ -186,6 +190,7 @@ def test_determinant_throw_true_raises(solver, tags, getkey):
     "solver,tags",
     [
         (lx.SVD(), ()),
+        (lx.RandomisedSVD(), ()),
         (lx.Normal(lx.Cholesky()), lx.positive_semidefinite_tag),
     ],
 )
@@ -711,6 +716,7 @@ def test_slogdet_grad_singular_pseudodet(getkey):
     "solver",
     (
         lx.SVD(),
+        lx.RandomisedSVD(),
         lx.Normal(lx.Cholesky()),
         lx.Normal(lx.HEVD()),
         lx.AutoLinearSolver(well_posed=False),
