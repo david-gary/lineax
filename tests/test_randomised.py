@@ -18,8 +18,11 @@ The suites that are parametrised by the solvers in `helpers.py` also run these s
 but only on tiny operators that the sketch covers completely.
 """
 
+import dataclasses
+
 import equinox as eqx
 import jax
+import jax.flatten_util as jfu
 import jax.lax as lax
 import jax.numpy as jnp
 import jax.random as jr
@@ -58,6 +61,9 @@ def _make_operator(matrix, max_rank=3):
         (lx.RandomisedSVD(), lx.SVD(), 20, 20),
         (lx.RandomisedSVD(), lx.SVD(), 30, 20),
         (lx.RandomisedSVD(), lx.SVD(), 20, 30),
+        (lx.RandomisedHEVD(power_iterations=1), lx.HEVD(), 20, 20),
+        (lx.RandomisedSVD(power_iterations=1), lx.SVD(), 30, 20),
+        (lx.RandomisedSVD(power_iterations=1), lx.SVD(), 20, 30),
     ),
 )
 @pytest.mark.parametrize(
@@ -77,6 +83,7 @@ def test_low_rank(solver, dense_solver, m, n, dtype, getkey):
 @pytest.mark.parametrize(
     "oversample, max_rank, sketch_size",
     (
+        (None, 3, 13),  # The default.
         (10, 3, 13),
         (1, 3, 4),
         (0, 3, 3),
@@ -127,6 +134,26 @@ def test_invalid_field(solver_cls):
         solver_cls(oversample=-1)
     with pytest.raises(ValueError, match="`target_rank` must be at least 1"):
         solver_cls(target_rank=0)
+    with pytest.raises(ValueError, match="`power_iterations` must be non-negative"):
+        solver_cls(power_iterations=-1)
+    probes = jnp.zeros((20, 3))
+    with pytest.raises(ValueError, match="`key` cannot be passed with `probes`"):
+        solver_cls(key=jr.key(0), probes=probes)
+    with pytest.raises(ValueError, match="`oversample` cannot be passed with `probes`"):
+        solver_cls(oversample=10, probes=probes)
+
+
+@pytest.mark.parametrize("solver_cls", (lx.RandomisedHEVD, lx.RandomisedSVD))
+def test_field_order(solver_cls):
+    names = [field.name for field in dataclasses.fields(solver_cls)]
+    assert names == [
+        "rcond",
+        "target_rank",
+        "oversample",
+        "power_iterations",
+        "key",
+        "probes",
+    ]
 
 
 def test_tall(getkey):
@@ -244,6 +271,40 @@ def test_target_rank(solver_cls, dense_solver, expected_sign, getkey):
                 rtol=1e-10,
                 atol=1e-10,
             )
+
+
+@pytest.mark.parametrize(
+    "solver_cls, dense_solver, m, n, dtype",
+    (
+        (lx.RandomisedHEVD, lx.HEVD(rcond=0.1), 100, 100, jnp.float64),
+        (lx.RandomisedHEVD, lx.HEVD(rcond=0.1), 100, 100, jnp.complex128),
+        (lx.RandomisedSVD, lx.SVD(rcond=0.1), 100, 100, jnp.float64),
+        # Complex and not Hermitian, so that only the conjugate transpose works.
+        (lx.RandomisedSVD, lx.SVD(rcond=0.1), 100, 80, jnp.complex128),
+        (lx.RandomisedSVD, lx.SVD(rcond=0.1), 80, 100, jnp.complex128),
+    ),
+)
+def test_power_iterations(solver_cls, dense_solver, m, n, dtype, getkey):
+    # Singular values 3, 2 and 1, and the rest equal to 0.01; when Hermitian, the
+    # eigenvalues are 3, -2, 1 and 0.01. This `target_rank` leaves out the 0.01s, as the
+    # `rcond` of the dense solver does. They blur the sketch, but each power iteration
+    # shrinks their effect by a factor of about 0.01**2.
+    size = min(m, n)
+    values = jnp.array([3, -2, 1] + [0.01] * (size - 3), dtype=dtype)
+    u, _ = jnp.linalg.qr(jr.normal(getkey(), (m, size), dtype=dtype))
+    hermitian = solver_cls is lx.RandomisedHEVD
+    if hermitian:
+        v = u
+    else:
+        v, _ = jnp.linalg.qr(jr.normal(getkey(), (n, size), dtype=dtype))
+    matrix = (u * values[None, :]) @ v.conj().T
+    operator = lx.MatrixLinearOperator(matrix, lx.hermitian_tag if hermitian else ())
+    vector = jr.normal(getkey(), (m,), dtype=dtype)
+    expected = lx.linear_solve(operator, vector, dense_solver).value
+    for power_iterations, close in ((0, False), (2, True)):
+        solver = solver_cls(target_rank=3, power_iterations=power_iterations)
+        out = lx.linear_solve(operator, vector, solver).value
+        assert tree_allclose(out, expected, rtol=1e-7, atol=1e-7) == close
 
 
 @pytest.mark.parametrize("solver_cls", (lx.RandomisedHEVD, lx.RandomisedSVD))
@@ -644,6 +705,72 @@ def test_key(solver_cls, dense_solver, make_key, getkey):
 
 
 @pytest.mark.parametrize(
+    "solver_cls, dense_solver",
+    ((lx.RandomisedHEVD, lx.HEVD()), (lx.RandomisedSVD, lx.SVD())),
+)
+def test_probes(solver_cls, dense_solver, getkey):
+    matrix = _make_matrix(getkey)
+    vector = {"a": jr.normal(getkey(), (2, 4)), "b": [jr.normal(getkey(), (3, 4))]}
+    _, unravel = jfu.ravel_pytree(vector)
+    operator = lx.FunctionLinearOperator(
+        lambda x: unravel(matrix @ jfu.ravel_pytree(x)[0]),
+        jax.eval_shape(lambda: vector),
+        (lx.MaxRankTag(3), lx.hermitian_tag),
+    )
+
+    def make_probes(test_matrix):
+        # The columns of `test_matrix`, in the structure of the operator's input, with
+        # one extra trailing axis.
+        return jax.vmap(unravel, in_axes=1, out_axes=-1)(test_matrix)
+
+    # The 3 + 10 random vectors that are drawn by default.
+    probes = make_probes(jr.normal(jr.key(0), (20, 13)))
+    assert probes["a"].shape == (2, 4, 13)
+    assert probes["b"][0].shape == (3, 4, 13)
+    state = solver_cls().init(operator, {})
+    assert eqx.tree_equal(solver_cls(probes=probes).init(operator, {}), state)
+
+    # Fewer probes than the declared rank, but enough for a smaller `target_rank`.
+    few = jtu.tree_map(lambda x: x[..., :2], probes)
+    with pytest.raises(ValueError, match="There are 2 `probes`, fewer than the 3"):
+        solver_cls(probes=few).init(operator, {})
+    *_, ranks, _ = solver_cls(target_rank=2, probes=few).init(operator, {})
+    assert ranks.value == (0, 2)
+
+    layout = "`probes` should have the structure of"
+    for wrong in (
+        vector,  # No extra axis.
+        jtu.tree_map(lambda x: jnp.moveaxis(x, -1, 0), probes),  # A leading one.
+        {"a": probes["a"], "b": [probes["b"][0][..., :12]]},  # Of different sizes.
+        (probes["a"], probes["b"][0]),  # A different structure.
+    ):
+        with pytest.raises(ValueError, match=layout):
+            solver_cls(probes=wrong).init(operator, {})
+    wrong = jtu.tree_map(lambda x: x.astype(jnp.float32), probes)
+    with pytest.raises(ValueError, match="must have the dtype of the operator's input"):
+        solver_cls(probes=wrong).init(operator, {})
+
+    # An operator of rank zero needs no probes, as it needs no random vectors.
+    tags = (lx.MaxRankTag(0), lx.hermitian_tag)
+    zero = lx.MatrixLinearOperator(jnp.zeros((20, 20)), tags)
+    out = lx.linear_solve(zero, jnp.ones(20), solver_cls(probes=jnp.zeros((20, 0))))
+    assert jnp.array_equal(out.value, jnp.zeros(20))
+
+    # Under `jit` and `vmap`, as with `key`: different probes, the same solution.
+    @jax.jit
+    @jax.vmap
+    def solve(probes):
+        return lx.linear_solve(operator, vector, solver_cls(probes=probes)).value
+
+    test_matrices = jr.normal(getkey(), (2, 20, 13))
+    out = solve(jax.vmap(make_probes)(test_matrices))
+    expected = lx.linear_solve(operator, vector, dense_solver).value
+    for i in range(2):
+        out_i = jtu.tree_map(lambda x: x[i], out)
+        assert tree_allclose(out_i, expected, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize(
     "solver, dense_solver",
     ((lx.RandomisedHEVD(), lx.HEVD()), (lx.RandomisedSVD(), lx.SVD())),
 )
@@ -761,11 +888,12 @@ _custom_vjp.defvjp(lambda x: (2 * x, None), lambda _, g: (2 * g,))
 
 
 @pytest.mark.parametrize("fn", (_while_loop, _input_dependent_check, _custom_vjp))
-def test_no_adjoint(fn):
+@pytest.mark.parametrize("power_iterations", (0, 1))
+def test_no_adjoint(fn, power_iterations):
     # These raise different types of error when JAX transposes them.
     x = jnp.arange(5.0)
     operator = lx.FunctionLinearOperator(fn, jax.eval_shape(lambda: x))
-    solver = lx.RandomisedSVD()
+    solver = lx.RandomisedSVD(power_iterations=power_iterations)
     with pytest.raises(Exception, match="products with the adjoint"):
         lx.linear_solve(operator, 2 * x, solver)
     # What the error message suggests.
@@ -773,3 +901,8 @@ def test_no_adjoint(fn):
     if fn is _custom_vjp:
         operator = lx.JacobianLinearOperator(lambda x, _: fn(x), x, jac="bwd")
         assert jnp.allclose(lx.linear_solve(operator, 2 * x, solver).value, x)
+    # A Hermitian operator is its own adjoint, so this needs no transpose.
+    struct = jax.eval_shape(lambda: x)
+    operator = lx.FunctionLinearOperator(fn, struct, lx.symmetric_tag)
+    solver = lx.RandomisedHEVD(power_iterations=power_iterations)
+    assert jnp.allclose(lx.linear_solve(operator, 2 * x, solver).value, x)

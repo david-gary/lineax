@@ -20,7 +20,7 @@ import equinox.internal as eqxi
 import jax.lax as lax
 import jax.numpy as jnp
 import jax.scipy as jsp
-from jaxtyping import Array, ArrayLike, PRNGKeyArray, PyTree, Real
+from jaxtyping import Array, ArrayLike, PRNGKeyArray, PyTree, Real, Shaped
 
 from .._misc import resolve_rcond
 from .._operator import AbstractLinearOperator, linearise, max_rank, rank_range
@@ -224,7 +224,8 @@ class RandomisedSVD(AbstractSketchingSolver[_SVDState], AbstractSVD):
 
     This sketches the operator (see [`lineax.AbstractSketchingSolver`][]), and computes
     the singular value decomposition of its projection. For each random vector, this
-    takes one matrix-vector product with the operator and one with its adjoint.
+    takes one matrix-vector product with the operator and one with its adjoint, and one
+    more of each per power iteration.
 
     This solver can handle low-rank operators of any shape. If the operator is
     Hermitian then [`lineax.RandomisedHEVD`][] is usually faster.
@@ -241,15 +242,17 @@ class RandomisedSVD(AbstractSketchingSolver[_SVDState], AbstractSVD):
     [Halko, Martinsson and Tropp (2011)](https://arxiv.org/abs/0909.4061).
     """
 
-    oversample: int = 10
-    key: PRNGKeyArray | None = None
     target_rank: int | None = None
+    oversample: int | None = None
+    power_iterations: int = 0
+    key: PRNGKeyArray | None = None
+    probes: PyTree[Array] | None = None
 
-    def _svd(self, operator: AbstractLinearOperator) -> tuple[Array, Array, Array]:
-        operator = linearise(operator)
-        q, _ = jnp.linalg.qr(flat_matmat(operator, self._test_matrix(operator)))
+    def _adjoint_matmat(
+        self, operator: AbstractLinearOperator, matrix: Shaped[Array, "m k"]
+    ) -> Shaped[Array, "n k"]:
         try:
-            adjoint_q = flat_matmat(operator.H, q)
+            return flat_matmat(operator.H, matrix)
         except Exception as e:
             e.add_note(
                 "lineax.RandomisedSVD: this was raised while computing matrix-vector "
@@ -259,6 +262,11 @@ class RandomisedSVD(AbstractSketchingSolver[_SVDState], AbstractSVD):
                 "solver that does not require the adjoint, such as `lineax.SVD`."
             )
             raise
+
+    def _svd(self, operator: AbstractLinearOperator) -> tuple[Array, Array, Array]:
+        operator = linearise(operator)
+        q, _ = jnp.linalg.qr(flat_matmat(operator, self._test_matrix(operator)))
+        adjoint_q = self._adjoint_matmat(operator, q)
         # Not `svd(adjoint_q.conj().T)` as this can fail on the CPU if the operator uses
         # an FFT (https://github.com/jax-ml/jax/issues/42548)
         v, s, uh = jsp.linalg.svd(adjoint_q, full_matrices=False)
@@ -270,4 +278,7 @@ RandomisedSVD.__init__.__doc__ = randomised_init_doc.format(
     values="singular values that are",
     size="max(N, M)",
     shape="(N, M)",
+    power_cost=(
+        "one more matrix-vector product with the operator and one with its adjoint"
+    ),
 )

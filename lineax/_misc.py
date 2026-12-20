@@ -114,6 +114,29 @@ def structure_equal(x, y) -> bool:
     return eqx.tree_equal(x, y) is True
 
 
+def num_columns(tree: PyTree, structure: PyTree, message: str) -> int | None:
+    """If `tree` has the tree structure and leaf shapes of `structure` (e.g.
+    `operator.in_structure()`), returns `None`: it is one vector. If instead every leaf
+    has one extra trailing axis, of the same size `k` on every leaf, returns `k`: it is
+    a matrix whose `k` columns are vectors. Otherwise raises a `ValueError` with
+    `message`.
+    """
+    leaves, treedef = jtu.tree_flatten(tree)
+    struct_leaves, struct_treedef = jtu.tree_flatten(structure)
+    if treedef == struct_treedef:
+        shapes = [jnp.shape(x) for x in leaves]
+        expected = [x.shape for x in struct_leaves]
+        if shapes == expected:
+            return None
+        if len(shapes) > 0 and all(
+            len(s) == len(e) + 1 and s[:-1] == e for s, e in zip(shapes, expected)
+        ):
+            sizes = {s[-1] for s in shapes}
+            if len(sizes) == 1:
+                return sizes.pop()
+    raise ValueError(message)
+
+
 def unit_phase(x: Array) -> Array:
     """`x / |x|`: the `sign` convention of `numpy.linalg.slogdet`, and zero at zero.
 
